@@ -23,8 +23,7 @@ def _resolve(path: str) -> Path:
 
 def _resolve_writable(path: str) -> Path:
     candidate = _resolve(path)
-    git_dir = WORKDIR / ".git"
-    if candidate == git_dir or git_dir in candidate.parents:
+    if path.replace("\\", "/").strip("/") == ".git" or path.replace("\\", "/").strip("/").startswith(".git/"):
         raise ValueError(f"refusing to modify git internals: {path}")
     return candidate
 

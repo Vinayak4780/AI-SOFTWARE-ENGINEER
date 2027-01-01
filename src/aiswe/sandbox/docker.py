@@ -112,13 +112,29 @@ class Sandbox:
         the next host commit -- so a model must never be able to write them.
         Commits still work: they only write objects, refs and the index."""
         git_dir = Path(self.repo_path) / ".git"
-        if not git_dir.is_dir():  # not a repo root (or a worktree's .git file)
+        actual_git_dir: Path | None = None
+        if git_dir.is_dir():
+            actual_git_dir = git_dir
+        elif git_dir.is_file():
+            # Linked worktrees have a `.git` file pointing at a directory in
+            # the common Git directory. Protect the actual config/hooks there.
+            try:
+                pointer = git_dir.read_text(encoding="utf-8").strip()
+                if pointer.startswith("gitdir:"):
+                    candidate = Path(pointer.split(":", 1)[1].strip())
+                    if not candidate.is_absolute():
+                        candidate = git_dir.parent / candidate
+                    actual_git_dir = candidate.resolve()
+            except (OSError, UnicodeDecodeError):
+                actual_git_dir = None
+        if actual_git_dir is None:
             return []
-        (git_dir / "hooks").mkdir(exist_ok=True)
+        (git_dir / "hooks").mkdir(exist_ok=True) if git_dir.is_dir() else None
         mounts = []
         for name in ("config", "hooks"):
-            if (git_dir / name).exists():
-                mounts += ["-v", f"{git_dir / name}:/workspace/.git/{name}:ro"]
+            source = actual_git_dir / name
+            if source.exists():
+                mounts += ["-v", f"{source}:/workspace/.git/{name}:ro"]
         return mounts
 
     def prepare_git(self, name: str, email: str, *, init: bool) -> None:

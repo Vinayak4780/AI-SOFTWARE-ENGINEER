@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -406,15 +407,14 @@ class AgentSession:
         return model_chain
 
     def _start_sandbox(self) -> None:
-        build_image()
-        init_in_sandbox = False
+        if shutil.which("git") is None:
+            raise SessionError("Git is required to run aiswe. Install Git on the host and try again.")
         if not _in_git_repo(self.repo_path):
             if _host_git_init(self.repo_path):
                 self.log(f"[git] {self.repo_path} wasn't a git repository -- initialized a new one (branch: main)")
             else:
-                init_in_sandbox = True
-                self.log("[security] warning: git isn't available on this machine, so the repo is initialized inside the "
-                         "sandbox and its .git/config and hooks are NOT write-protected for this run.")
+                raise SessionError("Could not initialize a Git repository on the host. Check directory permissions and Git configuration.")
+        build_image()
         if self.auto_approve and self.network:
             self.log("[security] warning: --yes with --network -- shell commands and GitHub actions still ask for approval "
                      "(set AISWE_ALLOW_UNATTENDED_NETWORK=1 to skip that too).")
@@ -422,7 +422,7 @@ class AgentSession:
         sandbox.start()
         self.sandbox = sandbox
         self.log(f"[sandbox] started container {sandbox.container_name} (network={'on' if self.network else 'off'})")
-        sandbox.prepare_git(*_git_identity(self.repo_path), init=init_in_sandbox)
+        sandbox.prepare_git(*_git_identity(self.repo_path), init=False)
 
     def _system_message(self) -> dict[str, Any]:
         system = SYSTEM_PROMPT + "\n\n" + SECURE_CODING_RULES + ("\n\n" + CHAT_PROMPT if self.chat else "")
