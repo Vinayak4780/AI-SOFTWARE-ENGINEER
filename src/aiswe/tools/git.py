@@ -10,12 +10,15 @@ from ..sandbox import Sandbox
 
 
 async def git_commit(sandbox: Sandbox, args: dict[str, Any]) -> str:
-    r = sandbox.call_helper("git_commit", message=args["message"])
+    reviewed_diff = args.get("_verified_diff")
+    if not isinstance(reviewed_diff, str):
+        return "ERROR: commit was not authorized by the security gate"
+    r = sandbox.commit_staged(message=args["message"], expected_diff=reviewed_diff)
     return (r.get("output") or "committed") if r.get("ok") else f"ERROR: {r.get('error')}"
 
 
 def get_diff(sandbox: Sandbox) -> str:
-    """Stages everything and returns the diff against HEAD, without committing."""
+    """Read the exact staged diff; the model container cannot write Git metadata."""
     r = sandbox.call_helper("git_diff")
     return r.get("diff", "") if r.get("ok") else ""
 

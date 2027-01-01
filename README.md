@@ -1,10 +1,12 @@
 # AI Software Engineer (aiswe)
 
 A sandboxed autonomous coding agent. Points at a local repo, takes a task
-description, plans and edits code, runs tests, and commits -- all inside an
-ephemeral, hardened Docker container with no network access by default.
+description, plans and edits code, runs tests, and commits through a separate
+security-gated helper. Work runs in ephemeral hardened Docker containers, with
+network access disabled by default.
 
-**Free models only.** No Claude, no paid API path -- see "Why no Claude" below.
+**Free models are preferred.** If configured providers include paid models,
+fallback may incur charges; see "Why no Claude" below.
 
 See [PLAN.md](PLAN.md) for the full architecture and roadmap. This is the
 Phase 1 MVP: a single-tenant CLI tool.
@@ -91,37 +93,13 @@ PLAN.md's Phase 3). Nothing is stubbed out ahead of being implemented.
 - **Approval gate** (`approval.py`): every state-changing tool call is shown to
   you -- as a diff for edits -- before it runs, unless `--yes` is passed.
 - **Evaluation harness** (`evaluation/`): `python -m aiswe.evaluation.evaluator`
-  runs the current three hand-authored tasks through the real CLI against fresh
-  scratch repos. It requires an agent success, a new commit, and separate
-  acceptance tests injected after the agent run; `--output results.json` saves
-  per-task outcomes. This small set is not a 50-task benchmark or SWE-bench
-  result, and a pass rate is not reported until the run actually completes.
-
-## Resume-ready project highlights
-
-Use or adapt these claims; they describe implemented scope, not benchmark results:
-
-- Built a Python autonomous coding agent with a hand-written LiteLLM tool loop,
-  15 callable tools, 15 built-in LLM provider integrations, and support for
-  custom OpenAI-compatible endpoints.
-- Implemented model-chain retries and fallback, planning, repo notes, reviewer
-  feedback, and human approval for state-changing actions.
-- Added a Docker task sandbox configured with dropped capabilities, no-new-
-  privileges, read-only root filesystem, CPU/memory/process limits, and network
-  disabled by default; `.git/config` and hooks are mounted read-only, including
-  linked worktrees.
-- Added a commit security gate with Gitleaks, Bandit, Semgrep, dependency
-  existence checks and OSV lookups, plus secret redaction. Unresolved high
-  findings or scanner errors require human approval; unattended commits are
-  denied. Unit coverage includes fail-closed behavior in
-  [`tests/test_security.py`](tests/test_security.py). This is a gate, not a
-  guarantee of vulnerability-free code.
-- Test snapshot reported for this checkout: 26 tests passed; one Docker-dependent
-  sandbox test could not run because Docker was unavailable. The Docker isolation
-  path was therefore not runtime-validated in that test run.
-
-Do not describe this as an 80% result on 50 tasks: the current evaluation set has
-three hand-authored tasks and is not SWE-bench.
+  runs 52 hand-authored functional tasks through the real CLI against fresh
+  scratch repos. It requires agent success, a new commit, and acceptance tests
+  injected after the run; `--output results.json` saves per-task outcomes.
+  This is a functional smoke suite, not SWE-bench or a measured completion
+  rate. No pass-rate claim is made until a real run and its results are saved.
+  The `CI` workflow can run the full suite manually and store its JSON output as
+  an artifact; this uses a configured model provider and may incur charges.
 
 ## Security
 
@@ -133,16 +111,19 @@ the code it writes is checked for vulnerabilities before it's committed.
   non-root user, process/memory/CPU limits, **read-only root filesystem**
   (only `/tmp` and home are writable tmpfs), no network unless `--network`,
   base image pinned by digest, gitleaks pinned by SHA-256.
-- **`.git/config` and `.git/hooks` are mounted read-only.** They can make your
-  *host* run code (`core.fsmonitor` fires on any `git status`, which editors
-  run constantly; hooks fire on your next commit), so the model can't write
-  them -- not even via `run_shell`. New repos are `git init`-ed on the host
-  first so this protection applies from the first run.
+- **The model container mounts all of `.git` read-only.** Shell commands,
+  including direct `git commit`, cannot update the index or refs. A separate
+  fixed helper stages a snapshot, then the scanner/reviewer gate checks its
+  staged diff; the final helper commits only if that exact diff still matches.
+  Config and hooks stay read-only in the helper container too. Linked worktrees
+  are rejected rather than run without this protection.
 - Edits to files your machine or CI executes (`.vscode/`, `.github/workflows/`,
   `Makefile`, `package.json`, `setup.py`, ...) are flagged on the approval card.
-- **Secrets never reach the model provider:** every tool result, diff and
-  repo-notes file is redacted (API keys, tokens, private keys, passwords in
-  URLs/assignments). Reading a secrets file (`.env`, `*.pem`, `id_rsa`, ...)
+- **Recognized credentials and selected PII are redacted before provider calls:**
+  every tool result, diff and repo-notes file is checked for API keys, tokens,
+  private keys, passwords in URLs/assignments, email addresses, US phone numbers
+  and US SSNs. This is pattern-based protection, not a comprehensive PII detector.
+  Reading a secrets file (`.env`, `*.pem`, `id_rsa`, ...)
   always asks first, even with `--yes`; writing a `[REDACTED:...]` placeholder
   back into a file is refused (it would destroy the real secret).
 - `GITHUB_TOKEN` is passed only to the fixed `gh`/`git push` commands, never to
@@ -176,15 +157,32 @@ Limits: scanners give leads, not proof, and work best for Python today
 (missing auth checks, rate limiting) that scanners can't, but it's a model --
 it can miss things. Treat this as a strong safety net, not a guarantee.
 
+The redaction tests use synthetic credentials and synthetic PII only. Run them
+with `python -m pytest tests/test_security.py -q`. The optional Promptfoo checks
+exercise the local agent against synthetic PII in a scratch repository:
+
+```bash
+npx promptfoo@latest eval -c evaluation/promptfoo/promptfooconfig.yaml --output evaluation/promptfoo/results.json
+```
+
+Set `AISWE_PROMPTFOO_PYTHON` to the Python executable for this checkout if
+`python` does not resolve to the project interpreter. Promptfoo runs the agent
+in Docker and uses the model/provider configured for aiswe. The result file is
+an evaluation artifact, not a claim that the tests have been run.
+
+The CLI currently reports token counts for the last model turn only. It does
+not calculate aggregate task latency or provider spend.
+
 ## Why no Claude
 
 The project started on the Claude Agent SDK (see PLAN.md's original architecture
-notes) but was deliberately switched to free-only models: Claude has no free
-API tier, so any real use would incur per-token cost. The tradeoff, confirmed
-in testing: free models are noticeably less reliable (the OpenRouter free
-Nvidia-hosted model returns intermittent `503 Service temporarily overloaded`)
-and generally weaker at multi-step tool-calling than Claude. The retry +
-model-fallback logic in `agent/developer.py` exists specifically to absorb that.
+notes) but was deliberately switched away from the Claude Agent SDK because it
+has no free API tier. This does not prevent configuring paid providers; a
+configured paid fallback can incur per-token cost. In testing, free models
+were noticeably less reliable (the OpenRouter free Nvidia-hosted model returned
+intermittent `503 Service temporarily overloaded`) and generally weaker at
+multi-step tool-calling than Claude. The retry + model-fallback logic in
+`agent/developer.py` exists specifically to absorb provider failures.
 
 ## Install (use it in any folder)
 
@@ -299,6 +297,9 @@ Flags:
 ## Current limits (see PLAN.md for what's next)
 
 - Single-tenant only; no service/API layer yet (Phase 3).
+- No hosted deployment is configured; the project is a local CLI. The CI
+  workflow validates unit tests and Docker isolation, while model-backed
+  evaluations are opt-in manual runs and may incur provider charges.
 - Sandbox runtime is standard `runc`; gVisor (`runsc`) hardening is Phase 0/2
   work that requires a real Linux WSL distro (Docker Desktop's own WSL VM
   doesn't support installing a custom container runtime).

@@ -3,8 +3,9 @@ from __future__ import annotations
 import pytest
 
 from aiswe.evaluation.evaluator import _task_passed
+from aiswe.evaluation.tasks import TASKS
 from aiswe.providers import PROVIDERS
-from aiswe.sandbox.docker import Sandbox
+from aiswe.sandbox.docker import Sandbox, SandboxError
 from aiswe.tools import TOOL_SCHEMAS
 
 
@@ -29,16 +30,40 @@ def test_public_feature_counts_match_implementation():
     assert len({schema["function"]["name"] for schema in TOOL_SCHEMAS}) == 15
 
 
-def test_linked_worktree_gitdir_mount_is_read_only(tmp_path):
+def test_evaluation_suite_has_at_least_fifty_unique_tasks():
+    assert len(TASKS) >= 50
+    assert len({task.id for task in TASKS}) == len(TASKS)
+    assert all(task.acceptance_tests for task in TASKS)
+
+
+def test_model_git_mount_is_read_only(tmp_path):
+    (tmp_path / ".git").mkdir()
+
+    assert Sandbox(tmp_path)._model_git_mounts() == [
+        "-v", f"{(tmp_path / '.git').resolve()}:/workspace/.git:ro"
+    ]
+
+
+def test_linked_worktrees_are_rejected_by_the_secure_sandbox(tmp_path):
     common = tmp_path / "common.git"
     worktree = tmp_path / "worktree"
-    hooks = common / "hooks"
-    hooks.mkdir(parents=True)
-    (common / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
-    (common / "config.lock").write_text("")
+    common.mkdir()
     worktree.mkdir()
     (worktree / ".git").write_text(f"gitdir: {common}\n")
 
-    mounts = Sandbox(worktree)._protected_git_mounts()
-    assert f"{common / 'config'}:/workspace/.git/config:ro" in mounts
-    assert f"{hooks}:/workspace/.git/hooks:ro" in mounts
+    with pytest.raises(SandboxError, match="Linked worktrees"):
+        Sandbox(worktree)._model_git_mounts()
+
+
+def test_git_metadata_symlinks_are_rejected(tmp_path):
+    repo = tmp_path / "repo"
+    external_git = tmp_path / "external.git"
+    repo.mkdir()
+    external_git.mkdir()
+    try:
+        (repo / ".git").symlink_to(external_git, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    with pytest.raises(SandboxError, match="symlinks or junctions"):
+        Sandbox(repo)._model_git_mounts()

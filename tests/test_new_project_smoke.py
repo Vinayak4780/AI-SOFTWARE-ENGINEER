@@ -27,8 +27,9 @@ def main() -> None:
         assert not _in_git_repo(str(tmp)), "temp folder unexpectedly inside a git repo"
         print("[ok] empty folder detected as not a git repo")
 
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp, check=True)
         with Sandbox(tmp, network=False) as sandbox:
-            sandbox.prepare_git("Smoke Tester", "smoke@example.com", init=True)
+            sandbox.prepare_git("Smoke Tester", "smoke@example.com")
             assert (tmp / ".git").is_dir(), "git init didn't land on the host folder"
             print("[ok] git init (visible on host)")
 
@@ -62,7 +63,9 @@ def main() -> None:
             assert "src/calc/core.py" in r["diff"], r
             print("[ok] reviewer diff works before the first commit")
 
-            r = sandbox.call_helper("git_commit", message="Initial project")
+            staged = sandbox.stage_changes()
+            assert staged["ok"], staged
+            r = sandbox.commit_staged("Initial project", staged["diff"])
             assert r["ok"], r
             print("[ok] first git_commit (no 'who are you' identity error)")
 

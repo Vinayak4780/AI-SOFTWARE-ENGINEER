@@ -6,6 +6,7 @@ Runs as the unprivileged sandbox user, inside the ephemeral per-task container.
 All paths are resolved relative to /workspace and rejected if they'd escape it.
 """
 import ast
+import hashlib
 import json
 import subprocess
 import sys
@@ -102,12 +103,49 @@ def write_file(path, content, **_):
     return {"ok": True}
 
 
-def git_commit(message, **_):
-    add = subprocess.run(["git", "add", "-A"], cwd=WORKDIR, capture_output=True, text=True)
+def _git(*args):
+    return subprocess.run(
+        ["git", "-c", "safe.directory=/workspace", "-c", "core.fsmonitor=false", *args],
+        cwd=WORKDIR,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _disabled_filter_options():
+    filters = _git(
+        "config", "--local", "--name-only", "--get-regexp",
+        r"^filter\..*\.(clean|smudge|process)$",
+    )
+    if filters.returncode not in (0, 1):
+        raise RuntimeError(filters.stderr or "could not inspect Git filter configuration")
+    keys = filters.stdout.splitlines()
+    return [arg for key in keys for arg in ("-c", f"{key}=")]
+
+
+def git_stage(**_):
+    add = _git(*_disabled_filter_options(), "add", "-A")
     if add.returncode != 0:
         return {"ok": False, "error": add.stderr}
-    commit = subprocess.run(
-        ["git", "commit", "-m", message], cwd=WORKDIR, capture_output=True, text=True
+    diff = _git("diff", "--cached", "--binary", "--no-ext-diff")
+    if diff.returncode != 0:
+        return {"ok": False, "error": diff.stderr}
+    return {"ok": True, "diff": diff.stdout}
+
+
+def git_commit(message, expected_diff_hash, git_name, git_email, **_):
+    diff = _git("diff", "--cached", "--binary", "--no-ext-diff")
+    if diff.returncode != 0:
+        return {"ok": False, "error": diff.stderr}
+    actual_hash = hashlib.sha256(diff.stdout.encode("utf-8")).hexdigest()
+    if actual_hash != expected_diff_hash:
+        return {"ok": False, "error": "staged changes differ from the security-reviewed diff"}
+    commit = _git(
+        "-c", f"user.name={git_name}",
+        "-c", f"user.email={git_email}",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "commit.gpgsign=false",
+        "commit", "-m", message,
     )
     if commit.returncode != 0:
         return {"ok": False, "error": commit.stderr or commit.stdout}
@@ -115,13 +153,8 @@ def git_commit(message, **_):
 
 
 def git_diff(**_):
-    """Stages everything (including new files) and returns the full diff
-    against HEAD, without committing -- used by the reviewer agent to see
-    exactly what a proposed commit would contain."""
-    add = subprocess.run(["git", "add", "-A"], cwd=WORKDIR, capture_output=True, text=True)
-    if add.returncode != 0:
-        return {"ok": False, "error": add.stderr}
-    diff = subprocess.run(["git", "diff", "--cached"], cwd=WORKDIR, capture_output=True, text=True)
+    """Return only the staged diff; staging is performed by the trusted host-controlled helper."""
+    diff = _git("diff", "--cached", "--binary", "--no-ext-diff")
     if diff.returncode != 0:
         return {"ok": False, "error": diff.stderr}
     return {"ok": True, "diff": diff.stdout}
@@ -134,6 +167,7 @@ ACTIONS = {
     "find_symbol": find_symbol,
     "edit_file": edit_file,
     "write_file": write_file,
+    "git_stage": git_stage,
     "git_commit": git_commit,
     "git_diff": git_diff,
 }

@@ -42,7 +42,7 @@ from ..approval import needs_approval, prompt_approval
 from ..memory.repo_memory import read_notes
 from ..model_router import build_model_chain, build_planner_chain, is_free_model
 from ..providers import completion_kwargs, get_provider, model_available, split_model_id, transport_warning
-from ..sandbox import Sandbox, build_image
+from ..sandbox import Sandbox, SandboxError, build_image
 from ..security.policy import approval_warnings, check_tool_call
 from ..security.redact import redact
 from ..tools import TOOL_SCHEMAS, execute_tool
@@ -422,7 +422,7 @@ class AgentSession:
         sandbox.start()
         self.sandbox = sandbox
         self.log(f"[sandbox] started container {sandbox.container_name} (network={'on' if self.network else 'off'})")
-        sandbox.prepare_git(*_git_identity(self.repo_path), init=False)
+        sandbox.prepare_git(*_git_identity(self.repo_path))
 
     def _system_message(self) -> dict[str, Any]:
         system = SYSTEM_PROMPT + "\n\n" + SECURE_CODING_RULES + ("\n\n" + CHAT_PROMPT if self.chat else "")
@@ -574,8 +574,22 @@ class AgentSession:
 
                 warnings = approval_warnings(name, args)
                 security_unresolved = False
+                approved_diff: str | None = None
                 if name == "git_commit":
+                    try:
+                        await asyncio.to_thread(sandbox.restart)
+                        staged = await asyncio.to_thread(sandbox.stage_changes)
+                    except (SandboxError, OSError, subprocess.SubprocessError) as exc:
+                        answer(f"ERROR: secure Git staging failed: {type(exc).__name__}: {exc}")
+                        continue
+                    if not staged.get("ok"):
+                        answer(f"ERROR: secure Git staging failed: {staged.get('error', 'unknown error')}")
+                        continue
+                    approved_diff = staged["diff"]
                     diff = await asyncio.to_thread(get_diff, sandbox)
+                    if diff != approved_diff:
+                        answer("ERROR: staged Git diff changed before security verification; retry git_commit.")
+                        continue
                     gate = await asyncio.to_thread(
                         run_commit_gate, sandbox, self.repo_path, diff, task,
                         pick_reviewer_model(model_chain, used_model), self.log,
@@ -607,7 +621,10 @@ class AgentSession:
                     result_text = ("DENIED: the security gate has unresolved findings or a check that couldn't run, "
                                    "and nobody is here to approve. Report the findings to the user instead of committing.")
                 elif not ask or await self.approver(name, args, warnings):
-                    result_text = await _run_tool(sandbox, name, args)
+                    tool_args = args
+                    if name == "git_commit" and approved_diff is not None:
+                        tool_args = {**args, "_verified_diff": approved_diff}
+                    result_text = await _run_tool(sandbox, name, tool_args)
                 else:
                     result_text = "DENIED: user denied this action"
 
@@ -631,7 +648,7 @@ def _print_event(event: dict[str, Any]) -> None:
         print(f"[tool:{event['model']}] {event['name']}({event['args']})")
     elif kind == "done" and event["usage"]:
         u = event["usage"]
-        print(f"\n--- done (last turn: {u['prompt_tokens']} in / {u['completion_tokens']} out tokens, $0 -- free model) ---")
+        print(f"\n--- done (last turn: {u['prompt_tokens']} input / {u['completion_tokens']} output tokens) ---")
 
 
 async def _terminal_approver(name: str, args: dict[str, Any], warnings: list[str]) -> bool:

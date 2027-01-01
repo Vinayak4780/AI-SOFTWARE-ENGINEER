@@ -12,6 +12,7 @@ syscall-level isolation with no code changes needed elsewhere.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -69,8 +70,11 @@ class Sandbox:
         self.runtime = runtime
         self.container_name = f"aiswe-task-{uuid.uuid4().hex[:12]}"
         self._started = False
+        self._git_name: str | None = None
+        self._git_email: str | None = None
 
     def start(self) -> None:
+        git_mounts = self._model_git_mounts()
         cmd = [
             "docker", "run", "-d", "--rm",
             "--name", self.container_name,
@@ -87,7 +91,7 @@ class Sandbox:
             "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m",
             "--tmpfs", f"/home/{SANDBOX_USER}:rw,exec,nosuid,nodev,size=512m,uid=1000,gid=1000,mode=700",
             "-v", f"{self.repo_path}:/workspace",
-            *self._protected_git_mounts(),
+            *git_mounts,
             "-w", "/workspace",
         ]
         # No host environment is forwarded into the container -- in particular
@@ -105,60 +109,62 @@ class Sandbox:
         if trust.exit_code != 0:
             raise SandboxError(f"failed to configure git in sandbox:\n{trust.stderr}")
 
-    def _protected_git_mounts(self) -> list[str]:
-        """.git/config and .git/hooks mounted read-only over the writable repo.
-        Both can make *the host* run code -- core.fsmonitor/core.hooksPath in
-        config fire on any `git status` (which editors run constantly), hooks on
-        the next host commit -- so a model must never be able to write them.
-        Commits still work: they only write objects, refs and the index."""
+    def _standard_git_dir(self) -> Path:
         git_dir = Path(self.repo_path) / ".git"
-        actual_git_dir: Path | None = None
-        if git_dir.is_dir():
-            actual_git_dir = git_dir
-        elif git_dir.is_file():
-            # Linked worktrees have a `.git` file pointing at a directory in
-            # the common Git directory. Protect the actual config/hooks there.
-            try:
-                pointer = git_dir.read_text(encoding="utf-8").strip()
-                if pointer.startswith("gitdir:"):
-                    candidate = Path(pointer.split(":", 1)[1].strip())
-                    if not candidate.is_absolute():
-                        candidate = git_dir.parent / candidate
-                    actual_git_dir = candidate.resolve()
-            except (OSError, UnicodeDecodeError):
-                actual_git_dir = None
-        if actual_git_dir is None:
-            return []
-        (git_dir / "hooks").mkdir(exist_ok=True) if git_dir.is_dir() else None
+        if git_dir.is_file():
+            raise SandboxError("Linked worktrees are not supported by the secure sandbox.")
+        if not git_dir.is_dir():
+            raise SandboxError("A host-initialized Git repository is required for the secure sandbox.")
+        if os.path.normcase(str(git_dir.resolve())) != os.path.normcase(str(git_dir.absolute())):
+            raise SandboxError("Git metadata directories must not be symlinks or junctions.")
+        return git_dir
+
+    def _model_git_mounts(self) -> list[str]:
+        """.git is read-only in the model container; only trusted commit helpers can write it."""
+        git_dir = self._standard_git_dir()
+        return ["-v", f"{git_dir}:/workspace/.git:ro"]
+
+    def _protected_git_mounts(self) -> list[str]:
+        """Protect Git configuration and hooks in the isolated trusted commit container."""
+        git_dir = self._standard_git_dir()
+        (git_dir / "hooks").mkdir(exist_ok=True)
         mounts = []
         for name in ("config", "hooks"):
-            source = actual_git_dir / name
+            source = git_dir / name
             if source.exists():
                 mounts += ["-v", f"{source}:/workspace/.git/{name}:ro"]
         return mounts
 
-    def prepare_git(self, name: str, email: str, *, init: bool) -> None:
-        """Give the container a git identity (its ~/.gitconfig only -- a repo's
-        own user.name/user.email still take precedence) so git_commit works,
-        and optionally `git init` the workspace for a brand-new project."""
+    def prepare_git(self, name: str, email: str) -> None:
+        """Give the container a git identity in its ephemeral ~/.gitconfig."""
         setup = (
             f"git config --global user.name {shlex.quote(name)} && "
             f"git config --global user.email {shlex.quote(email)}"
         )
-        if init:
-            setup += " && git init -q -b main"
+        self._git_name = name
+        self._git_email = email
         result = self.run_shell(setup, timeout=30)
         if result.exit_code != 0:
             raise SandboxError(f"failed to set up git in sandbox:\n{result.stderr}")
 
+    def restart(self) -> None:
+        """Kill prior shell processes before scanning a stable staged snapshot."""
+        if self._git_name is None or self._git_email is None:
+            raise SandboxError("Git identity has not been configured")
+        self.stop()
+        self.start()
+        self.prepare_git(self._git_name, self._git_email)
+
     def stop(self) -> None:
         if not self._started:
             return
-        subprocess.run(
+        result = subprocess.run(
             ["docker", "stop", "-t", "5", self.container_name],
             capture_output=True,
             text=True,
         )
+        if result.returncode != 0:
+            raise SandboxError(f"failed to stop sandbox before trusted Git operation:\n{result.stderr}")
         self._started = False
 
     def __enter__(self) -> "Sandbox":
@@ -204,3 +210,63 @@ class Sandbox:
             return json.loads(result.stdout)
         except json.JSONDecodeError:
             return {"ok": False, "error": f"bad helper output: {result.stdout!r} {result.stderr!r}"}
+
+    def _run_trusted_git_helper(self, action: str, timeout: int = 60, **kwargs: Any) -> dict[str, Any]:
+        if self._git_name is None or self._git_email is None:
+            return {"ok": False, "error": "Git identity has not been configured"}
+        cmd = [
+            "docker", "run", "--rm",
+            "--runtime", self.runtime,
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--pids-limit", "64",
+            "--memory", self.memory,
+            "--cpus", self.cpus,
+            "--network", "none",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
+            "--tmpfs", f"/home/{SANDBOX_USER}:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=700",
+            "-e", "GIT_CONFIG_NOSYSTEM=1",
+            "-v", f"{self.repo_path}:/workspace",
+            *self._protected_git_mounts(),
+            "-w", "/workspace",
+            IMAGE_NAME,
+            "python3", HELPER_PATH_IN_CONTAINER,
+        ]
+        payload = json.dumps({
+            "action": action,
+            "git_name": self._git_name,
+            "git_email": self._git_email,
+            **kwargs,
+        })
+        try:
+            result = subprocess.run(
+                cmd,
+                input=payload,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            return {"ok": False, "error": f"trusted Git operation timed out\n{stdout}{stderr}"}
+        if not result.stdout.strip():
+            return {"ok": False, "error": result.stderr.strip() or "trusted Git helper produced no output"}
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": f"bad trusted Git helper output: {result.stdout!r} {result.stderr!r}"}
+
+    def stage_changes(self) -> dict[str, Any]:
+        """Stage a stable workspace snapshot in a one-shot container unavailable to the model."""
+        return self._run_trusted_git_helper("git_stage")
+
+    def commit_staged(self, message: str, expected_diff: str) -> dict[str, Any]:
+        """Commit only the staged diff that passed the security and review gates."""
+        expected_hash = hashlib.sha256(expected_diff.encode("utf-8")).hexdigest()
+        return self._run_trusted_git_helper(
+            "git_commit",
+            message=message,
+            expected_diff_hash=expected_hash,
+        )

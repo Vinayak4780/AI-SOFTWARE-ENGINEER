@@ -57,7 +57,7 @@ class FakeSandbox:
         self.container_name = "fake"
     def start(self): pass
     def stop(self): pass
-    def prepare_git(self, name, email, init): pass
+    def prepare_git(self, name, email): pass
     def call_helper(self, action, **kw):
         if action == "write_file":
             written[kw["path"]] = kw["content"]

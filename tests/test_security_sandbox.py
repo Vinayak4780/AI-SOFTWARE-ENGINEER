@@ -62,7 +62,7 @@ def test_sandbox_security() -> None:
         config_before = (repo / ".git" / "config").read_text()
 
         with Sandbox(repo) as sb:
-            sb.prepare_git("t", "t@t.t", init=False)
+            sb.prepare_git("t", "t@t.t")
 
             # .git/config and hooks: read-only, even through a raw shell.
             assert sb.run_shell("echo '[core] fsmonitor = evil' >> .git/config").exit_code != 0
@@ -84,7 +84,20 @@ def test_sandbox_security() -> None:
             # that fails to load shows up as a scan error, asserted below.)
             (repo / "app.py").write_text(VULNERABLE_PY)
             (repo / "web.js").write_text(VULNERABLE_JS)
-            diff = get_diff(sb)  # stages everything, like the commit gate does
+            head_before = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            bypass = sb.run_shell("git add -A && git commit -m bypass")
+            assert bypass.exit_code != 0, "direct shell commit must not write read-only Git metadata"
+            head_after = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            assert head_after == head_before
+
+            staged = sb.stage_changes()
+            assert staged["ok"], staged
+            diff = staged["diff"]
+            assert get_diff(sb) == diff
             result = scanners.scan(sb, scanners.changed_files(diff), staged=True)
             print(result.summary())
             assert not result.errors, result.errors
@@ -97,8 +110,8 @@ def test_sandbox_security() -> None:
             assert any(f.tool == "gitleaks" for f in result.findings), "gitleaks missed the secret"
             assert FAKE_SECRET not in result.summary()  # bandit quotes it; the summary must not
 
-            # Commits still work with the read-only git config.
-            assert sb.call_helper("git_commit", message="test").get("ok")
+            # Only the trusted helper can commit the scanned staged snapshot.
+            assert sb.commit_staged("test", diff).get("ok")
 
             # Whole-repo scan (audit mode) works too.
             assert not scanners.scan(sb).errors

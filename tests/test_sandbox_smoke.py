@@ -63,9 +63,21 @@ def main() -> None:
             assert "NET_DOWN" in exec_result.stdout, "expected network to be disabled by default"
             print("[ok] network isolation confirmed (no egress)")
 
-            r = sandbox.call_helper("git_commit", message="smoke: edit hello.py")
-            assert r["ok"], r
-            print("[ok] git_commit")
+            before = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            bypass = sandbox.run_shell("git add -A && git commit -m 'bypass security gate'")
+            assert bypass.exit_code != 0, "model shell must not write Git metadata"
+            after = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            assert after == before, "direct shell commit bypassed the gate"
+
+            staged = sandbox.stage_changes()
+            assert staged["ok"], staged
+            committed = sandbox.commit_staged("smoke: edit hello.py", staged["diff"])
+            assert committed["ok"], committed
+            print("[ok] direct shell commit denied; trusted commit helper succeeded")
 
         log = subprocess.run(
             ["git", "log", "--oneline"], cwd=tmp, capture_output=True, text=True, check=True

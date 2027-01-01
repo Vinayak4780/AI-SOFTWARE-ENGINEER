@@ -51,6 +51,25 @@ def test_redacts_generic_assignment() -> None:
     assert n == 1 and "correct-horse" not in out and "DB_PASSWORD" in out
 
 
+def test_redacts_synthetic_pii() -> None:
+    text = "Contact: test.person@example.invalid, +1 (202) 555-0142, SSN 078-05-1120"
+
+    out, n = redact(text)
+
+    assert n == 3
+    assert "test.person@example.invalid" not in out
+    assert "202) 555-0142" not in out
+    assert "078-05-1120" not in out
+    assert "[REDACTED:email-address]" in out
+    assert "[REDACTED:us-phone]" in out
+    assert "[REDACTED:us-ssn]" in out
+
+
+def test_pii_redaction_leaves_non_pii_text_unchanged() -> None:
+    text = "version 1.2.3; office hours 09:30; username=alice"
+    assert redact(text) == (text, 0)
+
+
 # --- path policy ------------------------------------------------------------
 
 
@@ -183,7 +202,13 @@ def _run_session(monkeypatch, tmp_path, script, gate_results, auto_approve=False
     monkeypatch.setattr(developer, "run_commit_gate", lambda *a: next(gates))
 
     async def fake_run_tool(sandbox, name, args):
-        return {"read_file": "OPENAI_API_KEY=sk-proj-" + "x" * 40, "git_commit": "committed"}.get(name, "ok")
+        return {
+            "read_file": (
+                "OPENAI_API_KEY=sk-proj-" + "x" * 40
+                + "\nContact: test.person@example.invalid, +1 (202) 555-0142, SSN 078-05-1120"
+            ),
+            "git_commit": "committed",
+        }.get(name, "ok")
     monkeypatch.setattr(developer, "_run_tool", fake_run_tool)
 
     events, approvals = [], []
@@ -193,7 +218,12 @@ def _run_session(monkeypatch, tmp_path, script, gate_results, auto_approve=False
         return approve
 
     session = developer.AgentSession(str(tmp_path), emit=events.append, approver=approver, auto_approve=auto_approve)
-    session.sandbox = SimpleNamespace(stop=lambda: None, container_name="fake")
+    session.sandbox = SimpleNamespace(
+        stop=lambda: None,
+        restart=lambda: None,
+        stage_changes=lambda: {"ok": True, "diff": "+++ b/app.py\n+x"},
+        container_name="fake",
+    )
     asyncio.run(session.send("do it"))
     tool_msgs = [m["content"] for m in session.messages if m.get("role") == "tool"]
     return events, approvals, tool_msgs
@@ -226,6 +256,12 @@ def test_clean_gate_commits_and_results_are_redacted(monkeypatch, tmp_path) -> N
               _reply("done")]
     events, _, tool_msgs = _run_session(monkeypatch, tmp_path, script, [GateResult()], auto_approve=True)
     assert "sk-proj-" not in tool_msgs[0] and "[REDACTED:" in tool_msgs[0]
+    assert "test.person@example.invalid" not in tool_msgs[0]
+    assert "202) 555-0142" not in tool_msgs[0]
+    assert "078-05-1120" not in tool_msgs[0]
     assert all("sk-proj-" not in json.dumps(e) for e in events)  # nothing reaches the UI either
+    assert all("test.person@example.invalid" not in json.dumps(e) for e in events)
+    assert all("202) 555-0142" not in json.dumps(e) for e in events)
+    assert all("078-05-1120" not in json.dumps(e) for e in events)
     assert tool_msgs[1].startswith("ERROR:") and "protected" in tool_msgs[1]
     assert tool_msgs[2] == "committed"

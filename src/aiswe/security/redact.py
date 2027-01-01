@@ -1,10 +1,11 @@
-"""Strip secrets from text before it is sent to a model provider.
+"""Strip credentials and selected PII from text before model-provider calls.
 
 Everything a tool returns (file contents, command output, scanner reports)
 goes to whichever provider is serving the model -- possibly a free tier that
-logs prompts. redact() replaces anything that looks like a credential with a
-placeholder; policy.py then refuses writes that would put a placeholder back
-into a file (which would silently destroy the real secret).
+logs prompts. redact() replaces recognized credentials and common email, US
+phone, and US SSN formats with placeholders; it is not a comprehensive PII
+detector. policy.py refuses writes that would put a placeholder back into a
+file (which would silently destroy the original value).
 """
 
 from __future__ import annotations
@@ -17,6 +18,14 @@ PLACEHOLDER_PREFIX = "[REDACTED:"
 # group, keeping the surrounding text (e.g. the variable name) readable.
 _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL)),
+    ("us-ssn", re.compile(r"(?<!\d)(?!000|666|9\d{2})\d{3}-\d{2}-\d{4}(?!\d)")),
+    ("us-phone", re.compile(
+        r"(?<!\w)(?:\+?1[\s.-]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[\s.-]?[2-9]\d{2}[\s.-]?\d{4}(?!\w)"
+    )),
+    ("email-address", re.compile(
+        r"(?<![\w.+-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
+        r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z]{2,})(?![\w.-])"
+    )),
     ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b")),
     ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
