@@ -68,8 +68,8 @@ PLAN.md's Phase 3). Nothing is stubbed out ahead of being implemented.
 - **Tool surface** (`tools/`): a small, constrained ACI (Agent-Computer Interface)
   -- `read_file`, `list_dir`, `search_code`, `find_symbol`, `edit_file`, `write_file`,
   `run_shell`, `run_tests`, `git_commit`, `update_repo_notes`, `git_push`,
-  `create_pull_request`, `get_issue`, `comment_issue` -- modeled on SWE-agent's
-  ACI pattern, instead of giving the model an unrestricted shell.
+  `create_pull_request`, `get_issue`, `comment_issue`, `security_scan` -- 15 tools
+  total, modeled on SWE-agent's ACI pattern instead of giving the model an unrestricted shell.
 - **Reviewer agent** (`agent/reviewer.py`): every `git_commit` attempt is first
   reviewed by a *different* model than the one that wrote the change (a model
   reviewing its own output has blind spots about its own mistakes). If it
@@ -96,6 +96,32 @@ PLAN.md's Phase 3). Nothing is stubbed out ahead of being implemented.
   acceptance tests injected after the agent run; `--output results.json` saves
   per-task outcomes. This small set is not a 50-task benchmark or SWE-bench
   result, and a pass rate is not reported until the run actually completes.
+
+## Resume-ready project highlights
+
+Use or adapt these claims; they describe implemented scope, not benchmark results:
+
+- Built a Python autonomous coding agent with a hand-written LiteLLM tool loop,
+  15 callable tools, 15 built-in LLM provider integrations, and support for
+  custom OpenAI-compatible endpoints.
+- Implemented model-chain retries and fallback, planning, repo notes, reviewer
+  feedback, and human approval for state-changing actions.
+- Added a Docker task sandbox configured with dropped capabilities, no-new-
+  privileges, read-only root filesystem, CPU/memory/process limits, and network
+  disabled by default; `.git/config` and hooks are mounted read-only, including
+  linked worktrees.
+- Added a commit security gate with Gitleaks, Bandit, Semgrep, dependency
+  existence checks and OSV lookups, plus secret redaction. Unresolved high
+  findings or scanner errors require human approval; unattended commits are
+  denied. Unit coverage includes fail-closed behavior in
+  [`tests/test_security.py`](tests/test_security.py). This is a gate, not a
+  guarantee of vulnerability-free code.
+- Test snapshot reported for this checkout: 26 tests passed; one Docker-dependent
+  sandbox test could not run because Docker was unavailable. The Docker isolation
+  path was therefore not runtime-validated in that test run.
+
+Do not describe this as an 80% result on 50 tasks: the current evaluation set has
+three hand-authored tasks and is not SWE-bench.
 
 ## Security
 
