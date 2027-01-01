@@ -91,9 +91,11 @@ PLAN.md's Phase 3). Nothing is stubbed out ahead of being implemented.
 - **Approval gate** (`approval.py`): every state-changing tool call is shown to
   you -- as a diff for edits -- before it runs, unless `--yes` is passed.
 - **Evaluation harness** (`evaluation/`): `python -m aiswe.evaluation.evaluator`
-  runs a fixed task set through the real CLI against fresh scratch repos and
-  reports pass/fail per task -- use it to check whether a prompt/model/routing
-  change actually helped before assuming it did.
+  runs the current three hand-authored tasks through the real CLI against fresh
+  scratch repos. It requires an agent success, a new commit, and separate
+  acceptance tests injected after the agent run; `--output results.json` saves
+  per-task outcomes. This small set is not a 50-task benchmark or SWE-bench
+  result, and a pass rate is not reported until the run actually completes.
 
 ## Security
 

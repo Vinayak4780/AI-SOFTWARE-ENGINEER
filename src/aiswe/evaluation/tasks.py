@@ -15,6 +15,7 @@ class EvalTask:
     id: str
     files: dict[str, str]
     task: str
+    acceptance_tests: dict[str, str] = field(default_factory=dict)
     timeout_s: int = 240
 
 
@@ -29,6 +30,16 @@ TASKS: list[EvalTask] = [
             "Add a multiply(a, b) function to calc.py with a corresponding test "
             "in test_calc.py, then run the tests and commit."
         ),
+        acceptance_tests={
+            "test_acceptance.py": (
+                "from calc import multiply\n\n\n"
+                "def test_multiply_positive_and_negative():\n"
+                "    assert multiply(4, 5) == 20\n"
+                "    assert multiply(-3, 2) == -6\n\n\n"
+                "def test_multiply_zero():\n"
+                "    assert multiply(0, 9) == 0\n"
+            ),
+        },
     ),
     EvalTask(
         id="fix_failing_test",
@@ -44,6 +55,16 @@ TASKS: list[EvalTask] = [
             "test_divide_by_zero is currently failing. Fix divide() in calc.py so it "
             "raises ValueError on division by zero, then run the tests and commit."
         ),
+        acceptance_tests={
+            "test_acceptance.py": (
+                "import pytest\n\nfrom calc import divide\n\n\n"
+                "def test_divide_by_zero_raises_value_error():\n"
+                "    with pytest.raises(ValueError):\n"
+                "        divide(1, 0)\n\n\n"
+                "def test_divide_still_works():\n"
+                "    assert divide(10, 2) == 5\n"
+            ),
+        },
     ),
     EvalTask(
         id="multi_file_symbol_search",
@@ -71,5 +92,15 @@ TASKS: list[EvalTask] = [
             "is empty or None, instead of comparing directly. Add a test for this case "
             "in test_auth.py, run the tests, and commit."
         ),
+        acceptance_tests={
+            "test_acceptance.py": (
+                "from auth.service import AuthService\n\n\n"
+                "def test_login_rejects_empty_or_missing_credentials():\n"
+                "    service = AuthService()\n"
+                "    for username, password in [(None, 'secret'), ('', 'secret'), "
+                "('admin', None), ('admin', '')]:\n"
+                "        assert service.login(username, password) is False\n"
+            ),
+        },
     ),
 ]
